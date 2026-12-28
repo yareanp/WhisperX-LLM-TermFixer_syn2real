@@ -7,6 +7,7 @@ device = "cuda" if torch.cuda.is_available() else "cpu"
 df_terms = pd.read_csv("./test/dataset/dataset_full.csv")
 term_list = df_terms["term"].astype(str).str.lower().unique().tolist()
 # 3) VAD options (example)
+# Change?
 vad_options = {
     # "model_fp": "/path/to/pytorch_model.bin",
     "vad_onset": 0.15,
