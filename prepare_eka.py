@@ -31,13 +31,28 @@ SEED = 0
 TRIES = 3000      # random splits to compare; the best balanced one is kept
 COMMON = 3.0      # same cut-off as build_lexicon.py
 
-# Words that are part of a "drugs" tag in Eka but not part of the drug's name.
+# Eka's "drugs" tags also cover strengths, forms, company names, drug classes and some symptoms.
+# These rules were written by looking at the tuning set only.
 NOT_NAME = set("""
 tablet tablets tab tabs capsule capsules cap caps injection injections syrup suspension cream drop
-drops gel ointment solution lotion spray powder inhaler sachet vaccine
-mg mcg gm g ml iu gram grams milligram milligrams per percent slash
+drops gel ointment solution lotion spray powder inhaler sachet vaccine lozenge lozenges infusion kit
+soap shampoo transpules respules redicaps rotacaps mouth wash eye ear nasal oral topical liquid dry
+dusting sterile sugar free flavour flavor elixir
+mg mcg gm g ml iu gram grams milligram milligrams microgram micrograms unit units
+per percent slash by bar weight volume w v
 """.split())
-KEEP = {"insulin"}  # a real drug name, although it is also a common word
+COMPANY = re.compile(r"\b(limited|ltd|pvt|private|laborator(y|ies)|labs?|pharma\w*|healthcare|lifesciences?"
+                     r"|lifecare|industries|biotech|remedies|zydus cadila)\b")
+DRUG_CLASS = re.compile(
+    r"\b(\w*inhibitors?|\w*antagonists?|\w*agonists?|\w*blockers?|\w*diuretics?|statins?|\w*steroids?|nsaids?"
+    r"|ssris?|anti|anti(biotic|fungal|viral|histamin|coagulant|platelet|depressant|psychotic|epileptic|acid|diabet"
+    r"|hypertens|arrhythm|cholinerg|allerg|thrombot|bacteri|estrogen)\w*|antacids?|benzodiazepines?|sedatives?"
+    r"|\w*analgesics?|opioids?|laxatives?|\w*dilators?|supplements?|medicines?|medications?|drugs?|class|agents?"
+    r"|therapy|treatment|relaxants?|\w*suppress\w*|stimulants?|moisturi[sz]ers?|sulfonylureas?|macrolides?"
+    r"|cephalosporins?|\w*quinolones?|biguanides?|barbiturates?|triptans?|hormones?|thinners?|enzymes?|emulsion"
+    r"|vitamins|multivitamins?|probiotics?|relievers?|relaxers?|inhalers?|chemotherapy|angiotensin|prostaglandins?"
+    r"|\w+ type|teca)\b")
+SYMPTOM = re.compile(r"\b(\w*(itis|osis|pathy|pathic|algia|aemia|emia|tism|uria)|simplex|polyp|milia)\b")
 
 
 def entity_list(value):
@@ -50,15 +65,43 @@ def entity_list(value):
         return ast.literal_eval(value)
 
 
-def clean_drug(tag, generics):
-    """'Gelusil tablet' -> 'gelusil'; '300 mg per mL' and 'antibiotic' -> ''"""
-    words = re.findall(r"[a-z0-9]+", str(tag).lower())
-    words = [w for w in words if w not in NOT_NAME and not re.fullmatch(r"\d+(mg|mcg|gm|g|ml|iu)?", w)]
-    name = " ".join(words)
-    if name in generics or name in KEEP:
-        return name
-    is_name = any(len(w) >= 3 and zipf_frequency(w, "en") < COMMON for w in words)
-    return name if is_name else ""
+def clean_drug(tag, kinds):
+    """'Ecosprin Av 150 by 20 Capsule' -> 'ecosprin av'; 'Lupin Limited' and 'statins' -> ''
+
+    kinds maps each lexicon term to brand, variant, generic or both.
+    """
+    words = [w for w in re.findall(r"[a-z0-9]+", str(tag).lower().replace("'", ""))
+             if w not in NOT_NAME and not re.fullmatch(r"\d+(mg|mcg|gm|g|ml|iu)?", w)]
+    text = " ".join(words)
+    if not words or COMPANY.search(str(tag).lower()):
+        return ""
+    if text in kinds and not DRUG_CLASS.fullmatch(text):
+        return text
+    starts_with_brand = kinds.get(words[0]) == "brand" and not DRUG_CLASS.fullmatch(words[0])
+    if DRUG_CLASS.search(text) and not starts_with_brand:
+        return ""
+
+    def distinctive(w):
+        return len(w) >= 4 and (zipf_frequency(w, "en") < COMMON or kinds.get(w) in ("generic", "both"))
+
+    # The longest lexicon name at the start of the tag, or one distinctive word anywhere in it.
+    for n in range(min(5, len(words)), 0, -1):
+        name = " ".join(words[:n])
+        if name in kinds and any(distinctive(w) for w in words[:n]):
+            return name
+    for w in words:
+        if w in kinds and distinctive(w):
+            return w
+    # Not in the lexicon: keep short names that contain an uncommon word.
+    if len(words) > 3 or SYMPTOM.search(text) or not any(distinctive(w) for w in words):
+        return ""
+    return text
+
+
+def clip_drugs(tags, kinds):
+    """All different drugs in a clip. 'zerodol' is dropped if 'zerodol sp' is there too."""
+    names = list(dict.fromkeys(d for d in (clean_drug(t, kinds) for t in tags) if d))
+    return [n for n in names if not any(n != m and f" {n} " in f" {m} " for m in names)]
 
 
 def group_clips(df):
@@ -102,7 +145,7 @@ def choose_split(df):
 def main():
     lexicon = pd.read_csv(LEXICON, keep_default_na=False)
     all_terms = set(lexicon["term"])
-    generics = set(lexicon.loc[lexicon["kind"].isin(["generic", "both"]), "term"])
+    kinds = dict(zip(lexicon["term"], lexicon["kind"]))
 
     print("Downloading Eka (about 280 MB the first time)...")
     folder = Path(snapshot_download(REPO, repo_type="dataset", allow_patterns=["en/*.parquet"]))
@@ -119,8 +162,7 @@ def main():
 
     entities = df["medical_entities"].map(entity_list)
     df["drugs_raw"] = entities.map(lambda es: [e[0] for e in es if e[1] == "drugs"])
-    df["drugs"] = df["drugs_raw"].map(
-        lambda tags: list(dict.fromkeys(d for d in (clean_drug(t, generics) for t in tags) if d)))
+    df["drugs"] = df["drugs_raw"].map(lambda tags: clip_drugs(tags, kinds))
     df["n_drugs"] = df["drugs"].map(len)
     df["drug_group"] = df["n_drugs"].map(lambda n: "none" if n == 0 else "single" if n == 1 else "multi")
     df["group"] = group_clips(df)
@@ -158,6 +200,9 @@ def main():
     print(pd.crosstab(df["split"], df["drug_group"], margins=True).to_string())
     print("\nClips per set, by recording type:")
     print(pd.crosstab(df["split"], df["recording_context"].fillna("unknown")).to_string())
+    print("\nSpeakers per set and clips of the five biggest speakers:")
+    for name, part in df.groupby("split"):
+        print(f"  {name}: {part['speaker'].nunique()} speakers,", part["speaker"].value_counts().head(5).tolist())
     print("\nHours per set:", (df.groupby("split")["duration"].sum() / 3600).round(2).to_dict())
     print("Largest group of linked clips:", f"{df['group'].value_counts(normalize=True).iloc[0]:.0%} of all clips")
 
@@ -166,7 +211,7 @@ def main():
     if len(named):
         print(f"\nTuning set only: {len(named)} drug mentions, {named.nunique()} different drugs,",
               f"{named.isin(all_terms).mean():.0%} of mentions are in the lexicon")
-        dropped = [t for tags in tuning["drugs_raw"] for t in tags if not clean_drug(t, generics)]
+        dropped = [t for tags in tuning["drugs_raw"] for t in tags if not clean_drug(t, kinds)]
         print("Most common tags left out as 'not a name':",
               pd.Series(dropped, dtype=object).str.lower().value_counts().head(15).to_dict())
 
