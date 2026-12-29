@@ -51,7 +51,7 @@ def check_plain(model, labels, saved):
     print(f"Plain Whisper check passed: {hits}/{total} ({hits / total:.1%})")
 
 
-def load_inputs(model, limit):
+def load_inputs(model):
     clips = pd.read_csv("data/eka/tuning.csv")
     if set(clips["split"]) != {"tuning"} or clips["clip_id"].duplicated().any():
         raise ValueError("Expected unique tuning clips only. Check data/eka/tuning.csv.")
@@ -78,14 +78,15 @@ def load_inputs(model, limit):
                         all(math.isfinite(v) for v in scores)):
                     raise ValueError(f"{path}: expected {K} texts and scores per segment in {cid}")
             saved[cid] = segments
-            if len(saved) == limit:
-                break
+    if not saved:
+        raise ValueError(f"No saved clips in {path}")
 
-    expected = len(labels) if limit is None else min(limit, len(labels))
-    if len(saved) != expected:
-        raise ValueError(f"{path}: found {len(saved)} clips, expected {expected}. Check the Whisper run.")
-    if limit is None:
-        check_plain(model, labels, saved)
+    # Like score_eka.report, score only clips saved by transcribe_eka.py.
+    # A missing record is an unscored clip. A record with [] segments is scored as silence.
+    missing = labels.keys() - saved.keys()
+    missing_drugs = sum(labels[cid].n_drugs for cid in missing)
+    print(f"Whisper coverage: {len(saved)}/{len(labels)} tuning clips. "
+          f"Missing from JSONL: {len(missing)} clips, {missing_drugs} drug targets.")
     return labels, saved
 
 
@@ -134,7 +135,7 @@ def correct_clip(pipeline, cid, segments):
             "chosen": " ".join(chosen), "final": " ".join(final)}
 
 
-def read_progress(path, labels):
+def read_progress(path, saved):
     """Only repair an interrupted last write. Never discard a malformed complete row."""
     done = {}
     if not path.exists():
@@ -150,8 +151,10 @@ def read_progress(path, labels):
                 print(f"Removed an incomplete last line from {path}")
                 break
             cid = row["clip_id"]
-            if cid not in labels or cid in done or not all(isinstance(row[k], str) for k in STAGES):
+            if cid not in saved or cid in done or not all(isinstance(row[k], str) for k in STAGES):
                 raise ValueError(f"{path}: invalid or duplicate result for {cid}")
+            if row["plain"] != plain_text(saved[cid]):
+                raise ValueError(f"{path}: saved plain text differs for {cid}. Check the input files.")
             done[cid] = row
             if not line.endswith(b"\n"):
                 f.seek(0, 2)
@@ -160,12 +163,9 @@ def read_progress(path, labels):
     return done
 
 
-def run_correction(saved, terms, use_lm, path, done, total):
-    todo = [cid for cid in saved if cid not in done]
-    for cid in saved.keys() & done.keys():
-        if done[cid]["plain"] != plain_text(saved[cid]):
-            raise ValueError(f"{path}: saved plain text differs for {cid}. Check the input files.")
-    print(f"{len(saved) - len(todo)} clips already saved, {len(todo)} to process", flush=True)
+def run_correction(saved, selected, terms, use_lm, path, done):
+    todo = [cid for cid in selected if cid not in done]
+    print(f"{len(selected) - len(todo)} clips already saved, {len(todo)} to process", flush=True)
     if not todo:
         return
 
@@ -188,8 +188,8 @@ def run_correction(saved, terms, use_lm, path, done, total):
     steady = times[1:] or times
     seconds = sum(steady) / len(steady)
     print(f"Mean processing time: {seconds:.2f} s/clip")
-    if len(done) < total:
-        remaining = total - len(done)
+    if len(done) < len(saved):
+        remaining = len(saved) - len(done)
         print(f"Estimate for the remaining {remaining} clips of this model: {remaining * seconds / 60:.0f} min")
 
 
@@ -274,12 +274,17 @@ def main():
     mode = "nolm" if args.no_lm else "lm"
     path = RUNS / f"baseline_{args.model}_{mode}.jsonl"
     print(f"Baseline {args.model} ({mode}) -> {path}", flush=True)
-    labels, saved = load_inputs(args.model, args.limit)
+    labels, saved = load_inputs(args.model)
+    if args.limit is None:
+        check_plain(args.model, labels, saved)
+    elif args.limit > len(saved):
+        parser.error(f"Requested {args.limit} clips, only {len(saved)} were saved")
+    selected = list(saved)[:args.limit]
     terms = pd.read_csv("lexicon/drug_lexicon.csv", keep_default_na=False)["term"].tolist()
-    done = read_progress(path, labels)
-    run_correction(saved, terms, not args.no_lm, path, done, len(labels))
-    print(f"\n{args.model} ({mode}): {len(saved)}/{len(labels)} tuning clips")
-    report(labels, {cid: done[cid] for cid in saved}, terms)
+    done = read_progress(path, saved)
+    run_correction(saved, selected, terms, not args.no_lm, path, done)
+    print(f"\n{args.model} ({mode}): scoring {len(selected)}/{len(saved)} saved clips")
+    report(labels, {cid: done[cid] for cid in selected}, terms)
 
 
 if __name__ == "__main__":
