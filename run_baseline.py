@@ -127,12 +127,15 @@ def correct_clip(pipeline, cid, segments):
         return result
 
     # The original _forward owns selection, tie-breaking, replacement and LM decisions.
-    with patch.object(pipeline, "_phonetic_lexicon_replace", record), redirect_stdout(None):
+    # Keep what the authors print: every suggestion, and the ones that were accepted.
+    log = StringIO()
+    with patch.object(pipeline, "_phonetic_lexicon_replace", record), redirect_stdout(log):
         final = pipeline._forward({"inputs": None})["text"]
     if len(chosen) != len(segments) or corrected != final:
         raise RuntimeError(f"Unexpected correction output for clip {cid}")
     return {"clip_id": cid, "plain": plain_text(segments),
-            "chosen": " ".join(chosen), "final": " ".join(final)}
+            "chosen": " ".join(chosen), "final": " ".join(final),
+            "log": log.getvalue()}
 
 
 def read_progress(path, saved):
